@@ -12,6 +12,10 @@
 # pushing cli-vX.Y.Z. This workflow only packages an already-validated tag, so it
 # deliberately re-runs no tests.
 #
+# The image is published for amd64 and arm64. Each platform is built natively
+# and pushed by digest, with no tag of its own; the tags are created only once
+# both builds have passed the version check.
+#
 # The image is the plain CLI and nothing else. Anything operator-fleet specific
 # layers on top of it in a private repository.
 #
@@ -38,22 +42,31 @@ permissions:
   packages: write
 
 jobs:
-  build-push:
-    name: Build & push CLI image
+  resolve:
+    name: Resolve the tag
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      semver: ${{ steps.resolve.outputs.semver }}
 
     steps:
-      # One resolved version for the whole job. On a tag push github.ref_name is
+      # One resolved version for the whole run. On a tag push github.ref_name is
       # the tag; on a manual run it is the branch the workflow was started from,
       # so the input has to be used instead.
       - name: Resolve the tag to publish
         id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            version="${{ inputs.tag }}"
+          if [ "${EVENT}" = "workflow_dispatch" ]; then
+            version="${INPUT_TAG}"
           else
-            version="${{ github.ref_name }}"
+            version="${REF_NAME}"
           fi
           # Exact grammar only. A typo here would publish an image under a tag
           # nothing can resolve, or overwrite an unrelated one.
@@ -64,12 +77,40 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "semver=${version#cli-v}" >> "$GITHUB_OUTPUT"
 
+  build:
+    name: Build CLI image (${{ matrix.arch }})
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            cache: cli
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            cache: cli-arm64
+
+    # A matrix job's outputs are combined, and an empty one does not override:
+    # each leg sets only its own digest. The tags are the same in both.
+    outputs:
+      amd64: ${{ steps.verify.outputs.amd64 }}
+      arm64: ${{ steps.verify.outputs.arm64 }}
+      tags: ${{ steps.meta.outputs.tags }}
+
+    steps:
       - name: Checkout the tag
         uses: actions/checkout@v4
         with:
           # Checking out the tag rather than the dispatching branch is what makes
           # a manual run reproduce the tagged source exactly.
-          ref: ${{ steps.resolve.outputs.version }}
+          ref: ${{ needs.resolve.outputs.version }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -92,36 +133,80 @@ jobs:
           # against, and a moving tag would let the CLI change under it without a
           # commit.
           tags: |
-            type=raw,value=${{ steps.resolve.outputs.version }}
-            type=raw,value=${{ steps.resolve.outputs.semver }}
+            type=raw,value=${{ needs.resolve.outputs.version }}
+            type=raw,value=${{ needs.resolve.outputs.semver }}
 
-      - name: Build and push
+      - name: Build and push by digest
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./cli/Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=ghcr.io/warden-protocol/halo/cli,push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           # The tag being built, so the CLI reports a version the relay can parse
           # rather than falling back to "untagged".
           build-args: |
-            HALO_CLI_VERSION=${{ steps.resolve.outputs.version }}
-          cache-from: type=gha,scope=cli
-          cache-to: type=gha,mode=max,scope=cli
+            HALO_CLI_VERSION=${{ needs.resolve.outputs.version }}
+          cache-from: type=gha,scope=${{ matrix.cache }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache }}
 
+      # The digest is recorded only if the check passes, and nothing is tagged
+      # without both digests.
       - name: Verify the image reports the tag it was built from
+        id: verify
+        env:
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          EXPECTED: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          expected="${{ steps.resolve.outputs.version }}"
           reported="$(docker run --rm \
-            ghcr.io/warden-protocol/halo/cli:"${expected}" --version)"
+            "ghcr.io/warden-protocol/halo/cli@${DIGEST}" --version)"
           echo "reported: ${reported}"
           # Guards the failure this workflow exists to prevent: a published image
           # that reports "untagged" is refused by the relay's version gate, and
           # without this check that is only discovered at runtime.
-          if [ "${reported}" != "${expected}" ]; then
-            echo "::error::image reports '${reported}', expected '${expected}'"
+          if [ "${reported}" != "${EXPECTED}" ]; then
+            echo "::error::image reports '${reported}', expected '${EXPECTED}'"
             exit 1
           fi
+          echo "${ARCH}=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Tag CLI image
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create the multi-arch image under its tags
+        env:
+          IMAGE: ghcr.io/warden-protocol/halo/cli
+          TAGS: ${{ needs.build.outputs.tags }}
+          AMD64: ${{ needs.build.outputs.amd64 }}
+          ARM64: ${{ needs.build.outputs.arm64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAGS}" ] || [ -z "${AMD64}" ] || [ -z "${ARM64}" ]; then
+            echo "::error::missing tags or a platform digest; publishing nothing"
+            exit 1
+          fi
+          args=()
+          while IFS= read -r tag; do
+            if [ -n "${tag}" ]; then args+=(--tag "${tag}"); fi
+          done <<< "${TAGS}"
+          docker buildx imagetools create "${args[@]}" "${IMAGE}@${AMD64}" "${IMAGE}@${ARM64}"

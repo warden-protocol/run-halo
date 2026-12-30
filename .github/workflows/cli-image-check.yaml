@@ -1,0 +1,47 @@
+---
+# Builds the CLI image for arm64 on a pull request that changes how it is built.
+# Nothing is pushed.
+
+name: Check CLI image
+
+"on":
+  pull_request:
+    paths:
+      - ".github/workflows/cli-image.yaml"
+      - ".github/workflows/cli-image-check.yaml"
+      - "cli/Dockerfile"
+
+permissions:
+  contents: read
+
+jobs:
+  build-arm64:
+    name: Build CLI image (arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./cli/Dockerfile
+          platforms: linux/arm64
+          push: false
+          load: true
+          tags: halo-cli:check
+          build-args: |
+            HALO_CLI_VERSION=cli-v0.0.0
+
+      - name: Verify the image runs and reports its version
+        run: |
+          set -euo pipefail
+          reported="$(docker run --rm halo-cli:check --version)"
+          echo "reported: ${reported}"
+          [ "${reported}" = "cli-v0.0.0" ]
