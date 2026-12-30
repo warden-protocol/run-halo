@@ -47,9 +47,9 @@ export async function verifyAttestationHardware(baseUrl: string, model: string):
     const report = await response.json() as { model_attestations?: Array<{ signing_address?: string; intel_quote?: string; nvidia_payload?: string; request_nonce?: string }> };
     const attestation = (report.model_attestations || []).find((entry) => entry.signing_address && entry.intel_quote);
     if (!attestation) throw new Error("attestation report missing intel_quote / signing_address");
-    const { verifyModelAttestation, assertModelAttestationVerified } = await import("nearai-cloud-verifier");
-    const verified = await verifyModelAttestation(attestation as Parameters<typeof verifyModelAttestation>[0]);
-    assertModelAttestationVerified(verified as Parameters<typeof assertModelAttestationVerified>[0], attestation.request_nonce || "", attestation.signing_address || "");
+    const { assertIntelQuote, assertNvidiaGpu } = await import("./hardware");
+    await assertIntelQuote(attestation);
+    await assertNvidiaGpu(attestation);
     return attestation.signing_address!.toLowerCase();
   });
 }
